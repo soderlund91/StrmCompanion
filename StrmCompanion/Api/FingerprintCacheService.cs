@@ -187,7 +187,9 @@ namespace StrmCompanion.Api
         {
             var season = _libraryManager.GetItemById(seasonInternalId);
             if (season == null) return null;
-            // Walk up to find the series InternalId
+            // Prefer the season's own series reference; fall back to its parent folder.
+            var seriesId = (season as MediaBrowser.Controller.Entities.TV.Season)?.SeriesId ?? 0;
+            if (seriesId != 0) return seriesId;
             var parent = _libraryManager.GetItemById(season.ParentId);
             return parent?.InternalId;
         }

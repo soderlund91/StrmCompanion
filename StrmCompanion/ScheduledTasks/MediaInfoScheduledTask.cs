@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.IO;
@@ -403,15 +404,17 @@ namespace StrmCompanion.ScheduledTasks
 
         internal string GetItemDisplayName(BaseItem item)
         {
-            if (item.GetType().Name == "Episode" && item.IndexNumber.HasValue)
+            var episode = item as Episode;
+            if (episode != null && episode.IndexNumber.HasValue)
             {
-                var season = item.ParentId != 0 ? _libraryManager.GetItemById(item.ParentId) : null;
-                var series = season != null && season.ParentId != 0
-                    ? _libraryManager.GetItemById(season.ParentId)
-                    : null;
-                var s = item.ParentIndexNumber.HasValue ? item.ParentIndexNumber.Value.ToString("D2") : "??";
-                var e = item.IndexNumber.Value.ToString("D2");
-                return $"{series?.Name ?? "?"} S{s}E{e} - {item.Name}";
+                // Use the episode's own series reference: the parent of the parent folder is not the
+                // series when episodes have no season folder or series are grouped in folders like "K".
+                var seriesName = episode.Series?.Name;
+                if (string.IsNullOrEmpty(seriesName)) seriesName = episode.SeriesName;
+                if (string.IsNullOrEmpty(seriesName)) seriesName = "?";
+                var s = episode.ParentIndexNumber.HasValue ? episode.ParentIndexNumber.Value.ToString("D2") : "??";
+                var e = episode.IndexNumber.Value.ToString("D2");
+                return $"{seriesName} S{s}E{e} - {episode.Name}";
             }
             return item.Name;
         }

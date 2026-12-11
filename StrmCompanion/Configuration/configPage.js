@@ -1869,12 +1869,55 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
             root.style.setProperty('--plugin-footer-left', footerLeft + 'px');
         }
 
+        var pluginVersion = '';
+        var GITHUB_NEW_ISSUE_URL = 'https://github.com/soderlund91/StrmCompanion/issues/new';
+
+        // Points the "Open issue on GitHub" link at a new issue prefilled with a report template
+        // and the plugin/server versions.
+        function updateBugReportLink() {
+            var link = view.querySelector('#lnkBugNewIssue');
+            if (!link) return;
+
+            function apply(serverVersion) {
+                var body = [
+                    '### What happened?',
+                    '',
+                    '',
+                    '### What did you expect to happen?',
+                    '',
+                    '',
+                    '### Steps to reproduce',
+                    '1. ',
+                    '',
+                    '### Relevant log lines',
+                    '```',
+                    '',
+                    '```',
+                    '',
+                    '### Environment',
+                    '- StrmCompanion: ' + (pluginVersion ? 'v' + pluginVersion : 'unknown'),
+                    '- Emby Server: ' + (serverVersion || 'unknown'),
+                    '- Browser: ' + navigator.userAgent
+                ].join('\n');
+                link.href = GITHUB_NEW_ISSUE_URL +
+                    '?labels=bug&body=' + encodeURIComponent(body);
+            }
+
+            apply('');
+            try {
+                ApiClient.getSystemInfo()
+                    .then(function (info) { apply(info && info.Version); })
+                    .catch(function () {});
+            } catch (e) { /* keep the link without the server version */ }
+        }
+
         function initFooter() {
             applyPluginTheme();
 
             apiGet('strmcompanion/version')
                 .then(function (result) {
                     var ver = result.Version || '';
+                    pluginVersion = ver;
                     var footerVer = document.getElementById('footerVersionText');
                     if (footerVer && ver) {
                         var releaseUrl = 'https://github.com/soderlund91/StrmCompanion/releases/tag/v' + ver;
@@ -1935,7 +1978,10 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
                     });
                 });
 
-                view.querySelector('#btnOpenBugReport').addEventListener('click', function () { bugOverlay.classList.add('modal-visible'); });
+                view.querySelector('#btnOpenBugReport').addEventListener('click', function () {
+                    updateBugReportLink();
+                    bugOverlay.classList.add('modal-visible');
+                });
                 view.querySelector('#btnCloseBugReport').addEventListener('click', function () { bugOverlay.classList.remove('modal-visible'); });
                 bugOverlay.addEventListener('click', function (e) { if (e.target === bugOverlay) bugOverlay.classList.remove('modal-visible'); });
 

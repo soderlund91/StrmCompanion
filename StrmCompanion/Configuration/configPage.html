@@ -229,6 +229,18 @@
             display: inline-block; padding: 1px 7px; border-radius: 8px; font-size: 11px;
             font-weight: 600; vertical-align: middle; margin: 0 2px;
         }
+        .bug-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 22px; }
+        .bug-actions .bug-spacer { flex: 1; }
+        .bug-link-btn {
+            display: inline-flex; align-items: center; gap: 6px;
+            height: 36px; padding: 0 18px; border-radius: 4px;
+            font-size: 0.9em; font-weight: 600; text-decoration: none !important;
+            transition: filter 0.2s;
+        }
+        .bug-link-btn:hover { filter: brightness(1.15); }
+        .bug-link-btn .md-icon { font-size: 1.2em; }
+        .bug-link-primary   { background: #c62828; color: #fff !important; }
+        .bug-link-secondary { background: transparent; color: #ccc !important; border: 1px solid #555; }
         .help-tag-blue  { background: rgba(0,164,220,.15); color: #00a4dc; }
         .help-tag-green { background: rgba(82,181,75,.15);  color: #52B54B; }
 
@@ -1210,8 +1222,34 @@
                 </div>
             </div>
             <div class="modal-body-scroll">
-                <p style="color:#aaa;font-size:0.95em;">Coming soon.</p>
-                <div style="text-align:right;margin-top:20px;">
+                <div class="help-intro-box">
+                    Bugs and feature requests are tracked as issues on GitHub. You need a free GitHub account to open one.
+                    The button below opens a new issue with your plugin and server versions already filled in.
+                </div>
+
+                <div class="help-section-title"><i class="md-icon">checklist</i>Please include</div>
+                <ul class="help-steps">
+                    <li>What you did and what you expected to happen.</li>
+                    <li>What happened instead, including any error message shown.</li>
+                    <li>Which feature it concerns (Media Info, Intro detection, Merge/Split versions, ...).</li>
+                    <li>The relevant lines from the Emby server log (Dashboard → Logs), from around the time of the problem.</li>
+                </ul>
+
+                <div class="help-tip">
+                    <strong>Privacy:</strong> issues are public. Remove API keys, passwords, usernames and
+                    stream URLs with credentials from logs before posting.
+                </div>
+
+                <div class="bug-actions">
+                    <a id="lnkBugNewIssue" class="bug-link-btn bug-link-primary" target="_blank" rel="noopener"
+                       href="https://github.com/soderlund91/StrmCompanion/issues/new">
+                        <i class="md-icon">open_in_new</i>Open issue on GitHub
+                    </a>
+                    <a class="bug-link-btn bug-link-secondary" target="_blank" rel="noopener"
+                       href="https://github.com/soderlund91/StrmCompanion/issues">
+                        <i class="md-icon">search</i>Existing issues
+                    </a>
+                    <span class="bug-spacer"></span>
                     <button is="emby-button" type="button" id="btnCloseBugReport" class="raised" style="background:#444;color:#fff;padding:0 20px;">Close</button>
                 </div>
             </div>
