@@ -36,6 +36,8 @@ namespace StrmCompanion.Api
         public int MediaInfoFirstRetryDays { get; set; }
         public int MediaInfoSecondRetryDays { get; set; }
         public int MediaInfoLaterRetryDays { get; set; }
+        // Nullable so a request that leaves it out keeps the current value.
+        public bool? MediaInfoRetryDelayEnabled { get; set; }
     }
 
     [Route("/strmcompanion/mediainfo/scan", "POST", Summary = "Start a media info scan job")]
@@ -55,6 +57,9 @@ namespace StrmCompanion.Api
     public class GetMediaInfoJobStatus : IReturn<JobInfo>
     {
         public string JobId { get; set; }
+
+        // Number of results the caller already has; only newer ones are returned.
+        public int Since { get; set; }
     }
 
     [Route("/strmcompanion/mediainfo/job/{JobId}", "DELETE", Summary = "Cancel a media info job")]
@@ -90,6 +95,7 @@ namespace StrmCompanion.Api
         public int MediaInfoFirstRetryDays { get; set; }
         public int MediaInfoSecondRetryDays { get; set; }
         public int MediaInfoLaterRetryDays { get; set; }
+        public bool MediaInfoRetryDelayEnabled { get; set; }
     }
 
     public class MediaInfoStatsDto
@@ -121,6 +127,8 @@ namespace StrmCompanion.Api
     public class MediaInfoFailedListDto
     {
         public int TotalCount { get; set; }
+        // When false, failed items are probed on every scan and NextRetryUtc does not apply.
+        public bool RetryDelayEnabled { get; set; }
         public List<MediaInfoFailedItemDto> Items { get; set; } = new List<MediaInfoFailedItemDto>();
     }
 
@@ -170,6 +178,8 @@ namespace StrmCompanion.Api
             cfg.MediaInfoFirstRetryDays = ClampRetryDays(request.MediaInfoFirstRetryDays);
             cfg.MediaInfoSecondRetryDays = ClampRetryDays(request.MediaInfoSecondRetryDays);
             cfg.MediaInfoLaterRetryDays = ClampRetryDays(request.MediaInfoLaterRetryDays);
+            if (request.MediaInfoRetryDelayEnabled.HasValue)
+                cfg.MediaInfoRetryDelayEnabled = request.MediaInfoRetryDelayEnabled.Value;
             Plugin.Instance?.SaveConfiguration();
             return ToSettingsDto(cfg);
         }
@@ -191,11 +201,17 @@ namespace StrmCompanion.Api
             if (jobManager == null)
                 throw new Exception("JobManager is not initialized");
 
-            // Only a running full scan blocks a new one; auto-scan jobs must not.
-            var running = jobManager.GetAllJobs()
-                .FirstOrDefault(j => j.TaskId == "media-info" && j.Status == JobStatus.Running && !j.IsAutoScan);
-            if (running != null)
-                return new StartJobResponse { JobId = running.JobId };
+            // Only an active full scan blocks a new one; auto-scan jobs must not.
+            var active = jobManager.GetAllJobs()
+                .FirstOrDefault(j => j.TaskId == "media-info" && !j.IsAutoScan &&
+                                     (j.Status == JobStatus.Running || j.Status == JobStatus.Queued));
+            if (active != null)
+            {
+                // Queue it again in case the earlier request never reached the task, so a job can't stay stuck as Queued.
+                if (active.Status == JobStatus.Queued)
+                    PluginEntryPoint.TaskManager?.QueueScheduledTask<MediaInfoScheduledTask>();
+                return new StartJobResponse { JobId = active.JobId };
+            }
 
             var job = jobManager.CreateJob("media-info", 0, "Media Info Scan", null, null);
             // Register the token now so a cancel before the task starts is not lost.
@@ -208,7 +224,7 @@ namespace StrmCompanion.Api
 
         public object Get(GetMediaInfoJobStatus request)
         {
-            var job = PluginEntryPoint.JobManager?.GetJob(request.JobId);
+            var job = PluginEntryPoint.JobManager?.GetJobSnapshot(request.JobId, request.Since);
             if (job == null)
                 throw new ArgumentException("Job not found: " + request.JobId);
             return job;
@@ -221,8 +237,8 @@ namespace StrmCompanion.Api
 
         public object Get(GetAllMediaInfoJobs request)
         {
-            var jobs = PluginEntryPoint.JobManager?.GetAllJobs()
-                .Where(j => j.TaskId == "media-info")
+            // The list is only used to pick a job, so it leaves out the results.
+            var jobs = PluginEntryPoint.JobManager?.GetJobSnapshots("media-info", includeResults: false)
                 .OrderByDescending(j => j.StartedAt)
                 .ToList();
             return jobs ?? new List<JobInfo>();
@@ -269,6 +285,7 @@ namespace StrmCompanion.Api
                 .ToList();
 
             result.TotalCount = failed.Count;
+            result.RetryDelayEnabled = Plugin.Instance?.Configuration?.MediaInfoRetryDelayEnabled == true;
             result.Items = failed
                 .Take(maxItems)
                 .Select(x => new MediaInfoFailedItemDto
@@ -319,7 +336,8 @@ namespace StrmCompanion.Api
                 MediaInfoAutoScan = cfg.MediaInfoAutoScan,
                 MediaInfoFirstRetryDays = cfg.MediaInfoFirstRetryDays,
                 MediaInfoSecondRetryDays = cfg.MediaInfoSecondRetryDays,
-                MediaInfoLaterRetryDays = cfg.MediaInfoLaterRetryDays
+                MediaInfoLaterRetryDays = cfg.MediaInfoLaterRetryDays,
+                MediaInfoRetryDelayEnabled = cfg.MediaInfoRetryDelayEnabled
             };
     }
 }

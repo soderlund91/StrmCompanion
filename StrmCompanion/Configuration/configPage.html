@@ -37,7 +37,6 @@
         .sc-badge-green { display: inline-block; padding: 2px 8px; border-radius: 10px; background: rgba(82,181,75,.15);  color: #52B54B; font-size: 11px; }
         .sc-badge-none  { display: inline-block; padding: 2px 8px; border-radius: 10px; background: rgba(128,128,128,.15); color: #888;    font-size: 11px; }
         .sc-badge-err   { display: inline-block; padding: 2px 8px; border-radius: 10px; background: rgba(200,50,50,.15);  color: #cc4444; font-size: 11px; }
-
         .sc-progress-wrap { background: #444; border-radius: 4px; height: 8px; margin: 4px 0 16px; overflow: hidden; }
         .sc-progress-bar  { background: #00a4dc; height: 8px; width: 0%; transition: width 0.4s; }
 
@@ -621,8 +620,14 @@
                                     <p class="sc-info">How many .strm files are probed simultaneously. Keep low (1–3) to avoid IPTV rate-limit bans. Default: 2.</p>
                                 </div>
                             </div>
-                            <p class="sc-info" style="margin-top:12px;">How long a failed item waits before it is probed again. Longer waits mean fewer requests to dead streams. Applies right away, also to items that have already failed.</p>
-                            <div class="sc-settings-grid">
+                            <div class="inputContainer" style="margin-top:12px;margin-bottom:12px;">
+                                <label style="display:flex;align-items:center;gap:10px;cursor:pointer;font-size:13px;">
+                                    <input id="chkRetryDelay" type="checkbox" />
+                                    <span>Wait before probing failed items again</span>
+                                </label>
+                                <p class="sc-info">How long a failed item waits before it is probed again. Longer waits mean fewer requests to dead streams. Applies right away, also to items that have already failed. When off, every scan probes all items without media info, failed ones included.</p>
+                            </div>
+                            <div id="retryDelaySettings" class="sc-settings-grid">
                                 <div class="inputContainer">
                                     <label class="inputLabel inputLabelUnfocused" for="numFirstRetryDays">After 1st failure (days)</label>
                                     <input id="numFirstRetryDays" is="emby-input" type="number" class="emby-input" min="1" max="365" />
@@ -788,10 +793,11 @@
 
                         <div class="verticalSection">
                             <div class="sectionTitleContainer"><h2 class="sectionTitle">Movies merge scope</h2></div>
-                            <p class="sc-info">GlobalScope: merge movies across all movie libraries together. LibraryScope: each library merged independently.</p>
+                            <p class="sc-info">Global: merge movies across all movie libraries together. Per-library: each library merged independently. Disabled: skip movies.</p>
                             <div class="inputContainer">
                                 <label class="inputLabel inputLabelUnfocused" for="selectMergeMoviesScope">Movies scope</label>
                                 <select id="selectMergeMoviesScope" is="emby-select" class="emby-select-withcolor emby-select">
+                                    <option value="Disabled">Disabled</option>
                                     <option value="GlobalScope">Global (all movie libraries together)</option>
                                     <option value="LibraryScope">Per-library (each library separately)</option>
                                 </select>
@@ -1151,15 +1157,16 @@
 
                     <div class="help-section-title"><i class="md-icon">settings</i> Configure settings (first time)</div>
                     <ol class="help-steps">
-                        <li>Click <strong>Merge Version — Settings</strong> to expand the settings panel.</li>
+                        <li>Click <strong>Merge Version — Settings</strong> to expand the settings panel. Both movies and series are disabled by default.</li>
                         <li>
                             Set <strong>Movies scope</strong>:
+                            <br>• <em>Disabled</em> — movies are not processed.
                             <br>• <em>Global</em> — looks for duplicates across all your movie libraries combined.
                             <br>• <em>Per-library</em> — each library is checked independently (duplicates must be in the same library to be merged).
                         </li>
                         <li>
                             Set <strong>Series scope</strong>:
-                            <br>• <em>Disabled</em> — only movies are processed.
+                            <br>• <em>Disabled</em> — series and episodes are not processed.
                             <br>• <em>Enabled</em> — also merges duplicate episodes and refreshes series that share a TVDb ID in TV libraries with auto-grouping turned on.
                         </li>
                         <li>Optionally enable <strong>Auto-detect new movies and episodes</strong> so a merge runs automatically 30 seconds after a new item is added.</li>

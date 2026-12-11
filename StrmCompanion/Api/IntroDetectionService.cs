@@ -122,7 +122,7 @@ namespace StrmCompanion.Api
 
         public object Get(GetJobStatus request)
         {
-            var job = PluginEntryPoint.JobManager?.GetJob(request.JobId);
+            var job = PluginEntryPoint.JobManager?.GetJobSnapshot(request.JobId);
             if (job == null)
                 throw new InvalidOperationException("Job not found: " + request.JobId);
             return job;
@@ -130,9 +130,8 @@ namespace StrmCompanion.Api
 
         public object Get(GetAllJobs request)
         {
-            var jobs = PluginEntryPoint.JobManager?.GetAllJobs()
-                ?? Enumerable.Empty<JobInfo>();
-            return new List<JobInfo>(jobs);
+            return PluginEntryPoint.JobManager?.GetJobSnapshots(null, includeResults: true)
+                ?? new List<JobInfo>();
         }
 
         public void Delete(CancelJob request)

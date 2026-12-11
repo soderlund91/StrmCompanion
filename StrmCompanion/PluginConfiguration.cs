@@ -67,10 +67,16 @@ namespace StrmCompanion
         /// <summary>Days before an item is probed again after its third and every later failed attempt.</summary>
         public int MediaInfoLaterRetryDays { get; set; } = 7;
 
+        /// <summary>
+        /// When on, a failed item waits the retry days above before it is probed again. When off, every scan probes
+        /// all items without media info, failed ones included. Failures are recorded either way.
+        /// </summary>
+        public bool MediaInfoRetryDelayEnabled { get; set; } = false;
+
         // ── Merge Version ────────────────────────────────────────────────────────────
 
-        /// <summary>Scope for merging movies. "GlobalScope" = all libraries together; "LibraryScope" = each library independently.</summary>
-        public string MergeMoviesScope { get; set; } = "GlobalScope";
+        /// <summary>Scope for merging movies. "GlobalScope" = all libraries together; "LibraryScope" = each library independently; "Disabled" = skip.</summary>
+        public string MergeMoviesScope { get; set; } = "Disabled";
 
         /// <summary>Scope for series merging. "GlobalScope" = enabled (TV libs with auto-grouping); "Disabled" = skip.</summary>
         public string MergeSeriesScope { get; set; } = "Disabled";

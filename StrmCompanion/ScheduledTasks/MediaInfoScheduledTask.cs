@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using MediaBrowser.Controller.Entities;
@@ -30,6 +31,23 @@ namespace StrmCompanion.ScheduledTasks
         // Static because Emby creates its own instance of this task alongside the one in PluginEntryPoint.
         private static readonly ConcurrentDictionary<long, byte> _inFlight = new ConcurrentDictionary<long, byte>();
         public static bool IsInFlight(long itemId) => _inFlight.ContainsKey(itemId);
+
+        // All auto-scan items that overlap share one job, so adding many files doesn't create one job per file.
+        private sealed class AutoScanBatch
+        {
+            public JobInfo Job;
+            public CancellationToken Token;
+            public int Total;
+            public int Done;
+            public int Pending;
+        }
+
+        private static readonly object AutoScanLock = new object();
+        private static AutoScanBatch _autoScanBatch;
+
+        // Punctuation right after a URL, like the colon in "Failed to open <url>: 403", stays in the text.
+        private static readonly Regex UrlPattern =
+            new Regex(@"\b[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s""'<>]*[^\s""'<>.,;:!?)\]]", RegexOptions.Compiled);
 
         public MediaInfoScheduledTask(
             ILibraryManager libraryManager,
@@ -61,11 +79,21 @@ namespace StrmCompanion.ScheduledTasks
             };
         }
 
+        // Stream URLs often hold account credentials, so they never go into anything a user or a log can see.
+        internal static string MaskUrls(string text) =>
+            string.IsNullOrEmpty(text) ? text : UrlPattern.Replace(text, "<url>");
+
         public async Task Execute(CancellationToken cancellationToken, IProgress<double> progress)
         {
             if (IsRunning)
             {
                 _logger.Info("StrmCompanion MediaInfo: already running, skipping");
+
+                // A job started while the previous scan was still stopping must not stay stuck as Queued.
+                var skippedJobId = Interlocked.Exchange(ref _pendingJobId, null);
+                if (skippedJobId != null)
+                    PluginEntryPoint.JobManager?.FailJob(skippedJobId, "The previous scan was still stopping. Start the scan again.");
+
                 progress.Report(100);
                 return;
             }
@@ -74,7 +102,7 @@ namespace StrmCompanion.ScheduledTasks
             _logger.Info("StrmCompanion MediaInfo: task starting");
 
             var jobManager = PluginEntryPoint.JobManager;
-            var pendingId  = System.Threading.Interlocked.Exchange(ref _pendingJobId, null);
+            var pendingId  = Interlocked.Exchange(ref _pendingJobId, null);
             var job = (pendingId != null ? jobManager?.GetJob(pendingId) : null)
                       ?? jobManager?.CreateJob("media-info", 0, "Media Info Scan", null, null);
 
@@ -143,8 +171,9 @@ namespace StrmCompanion.ScheduledTasks
                     catch (OperationCanceledException) when (scanToken.IsCancellationRequested) { throw; }
                     catch (Exception ex)
                     {
-                        _logger.Warn("StrmCompanion: scan failed for '{0}': {1}", item.Name, ex.Message);
-                        jobManager?.AddEpisodeResult(job?.JobId, item.InternalId, "Error: " + ex.Message);
+                        var message = MaskUrls(ex.Message);
+                        _logger.Warn("StrmCompanion: scan failed for '{0}': {1}", item.Name, message);
+                        jobManager?.AddEpisodeResult(job?.JobId, item.InternalId, "Error: " + message);
                     }
                     finally
                     {
@@ -176,8 +205,8 @@ namespace StrmCompanion.ScheduledTasks
             }
             catch (Exception ex)
             {
-                _logger.Error("StrmCompanion MediaInfo: task failed: {0}", ex.Message);
-                jobManager?.FailJob(job?.JobId, ex.Message);
+                _logger.Error("StrmCompanion MediaInfo: task failed: {0}", MaskUrls(ex.Message));
+                jobManager?.FailJob(job?.JobId, MaskUrls(ex.Message));
                 progress.Report(100);
             }
             finally
@@ -202,31 +231,74 @@ namespace StrmCompanion.ScheduledTasks
             }
 
             var jobManager = PluginEntryPoint.JobManager;
-            var job = jobManager.CreateJob("media-info", 0, $"Auto-scan: {item.Name}", null, null);
-            job.IsAutoScan = true;
-            var token = jobManager.GetCancellationToken(job.JobId);
-            // Token is deliberately not passed to Task.Run: RunSingleAsync must always run to release the item and end the job.
-            Task.Run(() => RunSingleAsync(job, item, token));
-            return job.JobId;
+            AutoScanBatch batch;
+            lock (AutoScanLock)
+            {
+                batch = _autoScanBatch;
+                if (batch == null || batch.Token.IsCancellationRequested)
+                {
+                    var job = jobManager.CreateJob("media-info", 0, "Auto-scan", null, null);
+                    job.IsAutoScan = true;
+                    batch = new AutoScanBatch { Job = job, Token = jobManager.GetCancellationToken(job.JobId) };
+                    _autoScanBatch = batch;
+                }
+                batch.Total++;
+                batch.Pending++;
+            }
+
+            // The token is deliberately not passed to Task.Run: the item must always run to release itself and end the job.
+            Task.Run(() => RunAutoScanItemAsync(batch, item));
+            return batch.Job.JobId;
         }
 
-        private async Task RunSingleAsync(JobInfo job, BaseItem item, CancellationToken token)
+        private async Task RunAutoScanItemAsync(AutoScanBatch batch, BaseItem item)
         {
             var jobManager = PluginEntryPoint.JobManager;
+            var job = batch.Job;
+            var token = batch.Token;
             try
             {
                 jobManager.SetActivity(job.JobId, "Waiting for a free scan slot...");
                 using (await MediaInfoProbeLimiter.AcquireAsync(token).ConfigureAwait(false))
                 {
                     token.ThrowIfCancellationRequested();
-                    jobManager.UpdateProgress(job.JobId, 0, $"Scanning {item.Name}...");
                     await ScanItemCoreAsync(item, job, token).ConfigureAwait(false);
                 }
-                jobManager.CompleteJob(job.JobId);
             }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { jobManager.CancelJob(job.JobId); }
-            catch (Exception ex) { jobManager.FailJob(job.JobId, ex.Message); }
-            finally { _inFlight.TryRemove(item.InternalId, out _); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                var message = MaskUrls(ex.Message);
+                _logger.Warn("StrmCompanion: auto-scan failed for '{0}': {1}", item.Name, message);
+                jobManager.AddEpisodeResult(job.JobId, item.InternalId, "Error: " + message);
+            }
+            finally
+            {
+                _inFlight.TryRemove(item.InternalId, out _);
+                FinishAutoScanItem(batch);
+            }
+        }
+
+        private static void FinishAutoScanItem(AutoScanBatch batch)
+        {
+            var jobManager = PluginEntryPoint.JobManager;
+            int done, total;
+            bool finished;
+            lock (AutoScanLock)
+            {
+                done = ++batch.Done;
+                total = batch.Total;
+                finished = --batch.Pending == 0;
+                if (finished && ReferenceEquals(_autoScanBatch, batch))
+                    _autoScanBatch = null;
+            }
+
+            if (!finished)
+                jobManager.UpdateProgress(batch.Job.JobId, (double)done / total * 100.0, $"Scanned {done}/{total}");
+            else if (batch.Token.IsCancellationRequested)
+                jobManager.CancelJob(batch.Job.JobId);
+            else
+                jobManager.CompleteJob(batch.Job.JobId);
         }
 
         private async Task ScanItemCoreAsync(BaseItem item, JobInfo job, CancellationToken token)
@@ -235,13 +307,20 @@ namespace StrmCompanion.ScheduledTasks
             var refreshOptions = new MetadataRefreshOptions(new DirectoryService(_logger, _fileSystem))
             {
                 EnableRemoteContentProbe       = true,
-                ReplaceAllMetadata             = true,
+                // Must stay false: Emby then runs every remote metadata provider and overwrites unlocked fields,
+                // even in ValidationOnly mode (verified by decompiling Emby 4.10.1 MetadataService).
+                ReplaceAllMetadata             = false,
                 MetadataRefreshMode            = MetadataRefreshMode.ValidationOnly,
                 ImageRefreshMode               = MetadataRefreshMode.ValidationOnly,
                 EnableThumbnailImageExtraction = false,
                 ReplaceAllImages               = false
             };
             var failures = PluginEntryPoint.MediaInfoFailures;
+
+            // Without ReplaceAllMetadata, Emby only probes an item whose file looks changed. Clearing the date on this
+            // in-memory item makes it look changed, and the prober itself sets the real file date again.
+            var originalDateModified = item.DateModified;
+            item.DateModified = default(DateTimeOffset);
             try
             {
                 await _providerManager
@@ -250,8 +329,14 @@ namespace StrmCompanion.ScheduledTasks
             }
             catch (Exception ex) when (!token.IsCancellationRequested)
             {
-                failures?.RecordFailure(item.InternalId, ex.Message, DateTime.UtcNow);
+                failures?.RecordFailure(item.InternalId, MaskUrls(ex.Message), DateTime.UtcNow);
                 throw;
+            }
+            finally
+            {
+                // Still cleared means the prober didn't run, so the date must not be left wrong.
+                if (item.DateModified == default(DateTimeOffset))
+                    item.DateModified = originalDateModified;
             }
 
             // A cancelled refresh may return normally without probing, which must not count as a failure.
@@ -360,7 +445,7 @@ namespace StrmCompanion.ScheduledTasks
                 .ToList();
 
             var failures = PluginEntryPoint.MediaInfoFailures;
-            if (failures == null) return missing;
+            if (failures == null || !config.MediaInfoRetryDelayEnabled) return missing;
 
             var now = DateTime.UtcNow;
             var due = missing.Where(i => failures.IsRetryDue(i.InternalId, now)).ToList();

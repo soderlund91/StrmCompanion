@@ -31,6 +31,12 @@ namespace StrmCompanion.MergeVersion
         private readonly object _startLock = new object();
         private string _globalJobId;
 
+        // Series refreshed by the series phase, with the PresentationUniqueKey they had after the refresh.
+        // A refresh that did not resolve a problem will not resolve it the next time either, so a series
+        // is only refreshed again once its key has changed (or after a server restart).
+        // Only accessed by the series phase, which runs under VersionJobLock.
+        private readonly Dictionary<long, string> _refreshedSeriesKeys = new Dictionary<long, string>();
+
         public MergeVersionService(
             ILibraryManager libraryManager,
             IProviderManager providerManager,
@@ -189,23 +195,18 @@ namespace StrmCompanion.MergeVersion
                     ct.ThrowIfCancellationRequested();
                     var parents = new[] { lib.InternalId };
 
-                    var duplicates = FindDuplicateSeries(parents);
-                    _logger.Info("StrmCompanion MergeVersion: found {0} duplicate series in '{1}'",
-                        duplicates.Count, lib.Name);
-                    foreach (var series in duplicates)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        await RefreshSeriesAsync(series, ct).ConfigureAwait(false);
-                    }
+                    int alreadyGrouped;
+                    var ungrouped = FindUngroupedDuplicateSeries(parents, out alreadyGrouped);
+                    var duplicateRefreshed = await RefreshSeriesIfChangedAsync(ungrouped, ct).ConfigureAwait(false);
+                    _logger.Info("StrmCompanion MergeVersion: '{0}': {1} duplicate series group(s) already grouped, " +
+                                 "{2} series not grouped, refreshed {3} (others unchanged since their last refresh)",
+                        lib.Name, alreadyGrouped, ungrouped.Count, duplicateRefreshed);
 
                     var inconsistent = FindInconsistentSeries(parents);
-                    _logger.Info("StrmCompanion MergeVersion: found {0} inconsistent series in '{1}'",
-                        inconsistent.Count, lib.Name);
-                    foreach (var series in inconsistent)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        await RefreshSeriesAsync(series, ct).ConfigureAwait(false);
-                    }
+                    var inconsistentRefreshed = await RefreshSeriesIfChangedAsync(inconsistent, ct).ConfigureAwait(false);
+                    _logger.Info("StrmCompanion MergeVersion: '{0}': {1} inconsistent series, refreshed {2} " +
+                                 "(others unchanged since their last refresh)",
+                        lib.Name, inconsistent.Count, inconsistentRefreshed);
                 }
 
                 // Merge episode alternate versions in all TV libraries
@@ -218,7 +219,16 @@ namespace StrmCompanion.MergeVersion
                 }
             }
 
-            // Phase 2: Movies
+            // Phase 2: Movies (if enabled)
+            if (cfg.MergeMoviesScope == "Disabled")
+            {
+                _logger.Info("StrmCompanion MergeVersion: movies merge disabled, skipping movies");
+                _jobManager.UpdateProgress(job.JobId, 100,
+                    cfg.MergeSeriesScope == "Disabled" ? "Movies and series merge are disabled" : "Movies merge disabled");
+                _jobManager.CompleteJob(job.JobId);
+                return;
+            }
+
             _jobManager.UpdateProgress(job.JobId, 5, "Processing movies...");
             _logger.Info("StrmCompanion MergeVersion: movies scope = {0}", Plugin.Instance.Configuration.MergeMoviesScope);
 
@@ -280,7 +290,27 @@ namespace StrmCompanion.MergeVersion
             return tvLibraries;
         }
 
-        private List<Series> FindDuplicateSeries(long[] parents)
+        // Series that share a provider id with another series but not yet its PresentationUniqueKey,
+        // i.e. Emby's automatic series grouping has not combined them. Groups whose members already
+        // share one key are counted in alreadyGrouped and left alone.
+        private List<Series> FindUngroupedDuplicateSeries(long[] parents, out int alreadyGrouped)
+        {
+            alreadyGrouped = 0;
+            var result = new List<Series>();
+            foreach (var group in FindDuplicateSeriesGroups(parents))
+            {
+                var keys = group.Select(s => s.PresentationUniqueKey ?? string.Empty)
+                                .Distinct(StringComparer.Ordinal)
+                                .Count();
+                if (keys == 1)
+                    alreadyGrouped++;
+                else
+                    result.AddRange(group);
+            }
+            return result;
+        }
+
+        private List<List<Series>> FindDuplicateSeriesGroups(long[] parents)
         {
             var allSeries = _libraryManager.GetItemList(new InternalItemsQuery
             {
@@ -319,7 +349,7 @@ namespace StrmCompanion.MergeVersion
             return parentMap.Keys
                 .GroupBy(id => Find(id, parentMap))
                 .Where(g => g.Count() >= 2)
-                .Select(g => idToSeries[g.Key])
+                .Select(g => g.Select(id => idToSeries[id]).ToList())
                 .ToList();
         }
 
@@ -332,23 +362,52 @@ namespace StrmCompanion.MergeVersion
                 AncestorIds = parents
             }).OfType<Episode>().ToList();
 
-            var inconsistentIds = new HashSet<long>();
+            var seriesById = new Dictionary<long, Series>();
+            var inconsistent = new Dictionary<long, Series>();
             foreach (var ep in episodes)
             {
                 if (string.IsNullOrEmpty(ep.SeriesPresentationUniqueKey)) continue;
-                var series = _libraryManager.GetItemById(ep.SeriesId) as Series;
+                if (inconsistent.ContainsKey(ep.SeriesId)) continue;
+
+                Series series;
+                if (!seriesById.TryGetValue(ep.SeriesId, out series))
+                {
+                    series = _libraryManager.GetItemById(ep.SeriesId) as Series;
+                    seriesById[ep.SeriesId] = series;
+                }
                 if (series == null) continue;
+
                 if (!string.Equals(ep.SeriesPresentationUniqueKey, series.PresentationUniqueKey,
                     StringComparison.Ordinal))
                 {
-                    inconsistentIds.Add(series.InternalId);
+                    inconsistent[series.InternalId] = series;
                 }
             }
 
-            return inconsistentIds
-                .Select(id => _libraryManager.GetItemById(id) as Series)
-                .Where(s => s != null)
-                .ToList();
+            return inconsistent.Values.ToList();
+        }
+
+        // Refreshes each series unless it was refreshed before and its PresentationUniqueKey has not
+        // changed since. Returns the number of series refreshed.
+        private async Task<int> RefreshSeriesIfChangedAsync(List<Series> seriesList, CancellationToken ct)
+        {
+            int refreshed = 0;
+            foreach (var series in seriesList)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                string keyAfterLastRefresh;
+                if (_refreshedSeriesKeys.TryGetValue(series.InternalId, out keyAfterLastRefresh) &&
+                    string.Equals(keyAfterLastRefresh, series.PresentationUniqueKey, StringComparison.Ordinal))
+                    continue;
+
+                await RefreshSeriesAsync(series, ct).ConfigureAwait(false);
+                refreshed++;
+
+                var current = _libraryManager.GetItemById(series.InternalId) ?? series;
+                _refreshedSeriesKeys[series.InternalId] = current.PresentationUniqueKey;
+            }
+            return refreshed;
         }
 
         private List<CollectionFolder> GetAllTvLibraries()

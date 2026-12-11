@@ -89,7 +89,7 @@ namespace StrmCompanion.Api
 
         public object Get(GetSplitVersionJobStatus request)
         {
-            var job = PluginEntryPoint.JobManager?.GetJob(request.JobId);
+            var job = PluginEntryPoint.JobManager?.GetJobSnapshot(request.JobId);
             if (job == null)
                 throw new ArgumentException("Job not found: " + request.JobId);
             return job;

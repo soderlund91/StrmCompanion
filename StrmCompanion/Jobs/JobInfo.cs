@@ -24,5 +24,8 @@ namespace StrmCompanion.Jobs
 
         /// <summary>Display titles for items in EpisodeResults, keyed by InternalId.</summary>
         public Dictionary<long, string> ItemTitles { get; set; } = new Dictionary<long, string>();
+
+        /// <summary>Total results for the job. Set on snapshots, which may hold only part of them.</summary>
+        public int ResultCount { get; set; }
     }
 }

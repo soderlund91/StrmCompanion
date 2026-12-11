@@ -47,8 +47,12 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
         var currentSeasonId = null;
         var mediaJobId       = null;
         var mediaPoll        = null;
+        var mediaJobWatch    = null;
+        var mediaCancelledJobId = null;
         var mediaLiveRendered = {};
         var mediaStatsTick   = 0;
+        var mediaResultsSeen = 0;
+        var mediaStatsBusy   = false;
         var mergeJobId       = null;
         var mergePoll        = null;
         var mergeLiveRendered = {};
@@ -61,13 +65,21 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
         // Queue state
         var queueItems        = [];   // { seriesId, seasonId, seriesName, seasonName, status }
         var queueRunning      = false;
+        var viewShownBefore   = false;
         var currentQueueIndex = -1;
         var allEpisodeResults = [];   // { item, results:{}, status }
 
         // ============================================================= TAB SWITCHING
+        // Remembered so coming back to the page, e.g. after switching browser tabs, keeps the tab that was open.
+        var TAB_KEY = 'strmcompanion-main-tab';
+        var lastMainTab = 'home';
+        try { lastMainTab = sessionStorage.getItem(TAB_KEY) || 'home'; } catch (e) { }
+
         view.querySelectorAll('.sc-main-tab-btn').forEach(function (btn) {
             btn.addEventListener('click', function () {
                 var target = btn.getAttribute('data-sc-main');
+                lastMainTab = target;
+                try { sessionStorage.setItem(TAB_KEY, target); } catch (e) { }
 
                 view.querySelectorAll('.sc-main-tab-btn').forEach(function (b) {
                     b.classList.toggle('active', b === btn);
@@ -773,6 +785,10 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
         // ============================================================= MEDIA INFO
 
         function loadMediaStats() {
+            // Never run two at once, since each one reads the whole library.
+            if (mediaStatsBusy) return;
+            mediaStatsBusy = true;
+
             var loading = view.querySelector('#statsLoading');
             var errEl   = view.querySelector('#statsError');
 
@@ -781,6 +797,7 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
 
             apiGet('strmcompanion/mediainfo/stats')
                 .then(function (stats) {
+                    mediaStatsBusy = false;
                     loading.style.display = 'none';
 
                     var movies   = stats.Movies;
@@ -809,6 +826,7 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
                 })
                 .catch(function (err) {
                     console.error('StrmCompanion MediaInfo: stats error', err);
+                    mediaStatsBusy = false;
                     loading.style.display = 'none';
                     errEl.style.display   = '';
                 });
@@ -842,20 +860,23 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
                         list.innerHTML = '<span style="color:#aaa;">No failed items.</span>';
                         return;
                     }
+                    // Without the retry wait every scan probes failed items, so a retry time would be wrong.
+                    var showRetry = result.RetryDelayEnabled === true;
                     var rows = result.Items.map(function (item) {
                         return '<tr>' +
                             '<td>' + escapeHtml(item.Name || '') + '</td>' +
                             '<td>' + escapeHtml(item.LastError || '') + '</td>' +
                             '<td>' + item.FailureCount + '</td>' +
                             '<td>' + escapeHtml(new Date(item.LastAttemptUtc).toLocaleString()) + '</td>' +
-                            '<td>' + escapeHtml(formatRetry(item)) + '</td>' +
+                            (showRetry ? '<td>' + escapeHtml(formatRetry(item)) + '</td>' : '') +
                             '</tr>';
                     }).join('');
                     var note = result.TotalCount > result.Items.length
                         ? '<p class="sc-info">Showing the ' + result.Items.length + ' most recent of ' + result.TotalCount + ' failed items.</p>'
                         : '';
                     list.innerHTML = note + '<table class="sc-failed-table"><thead><tr>' +
-                        '<th>Item</th><th>Reason</th><th>Attempts</th><th>Last attempt</th><th>Next retry</th>' +
+                        '<th>Item</th><th>Reason</th><th>Attempts</th><th>Last attempt</th>' +
+                        (showRetry ? '<th>Next retry</th>' : '') +
                         '</tr></thead><tbody>' + rows + '</tbody></table>';
                 })
                 .catch(function (err) {
@@ -876,8 +897,9 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
             runMediaScan('strmcompanion/mediainfo/failed/retry');
         }
 
-        function runMediaScan(startPath) {
+        function showMediaProgress(activity, percent) {
             mediaLiveRendered = {};
+            mediaResultsSeen  = 0;
             mediaStatsTick    = 0;
             view.querySelector('#mediaHistoryRows').innerHTML         = '';
             view.querySelector('#mediaHistorySection').style.display  = 'none';
@@ -885,8 +907,47 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
             view.querySelector('#mediaScanControls').style.display    = 'none';
             view.querySelector('#mediaProgressSection').style.display = '';
             view.querySelector('#mediaResultsSection').style.display  = 'none';
-            view.querySelector('#mediaStatusText').textContent        = 'Starting...';
-            view.querySelector('#mediaProgressBar').style.width       = '0%';
+            view.querySelector('#mediaStatusText').textContent        = activity;
+            view.querySelector('#mediaProgressBar').style.width       = percent + '%';
+        }
+
+        // A full scan in progress. Auto-scan jobs must not hide the scan controls, and a job cancelled from this page
+        // can still show as running for a moment.
+        function findActiveMediaJob(jobs) {
+            return (jobs || []).find(function (j) {
+                return (j.Status === 'Running' || j.Status === 'Queued') && !j.IsAutoScan && j.JobId !== mediaCancelledJobId;
+            });
+        }
+
+        function attachToMediaJob(job) {
+            showMediaProgress(job.CurrentActivity || 'Resuming...', job.ProgressPercent || 0);
+            mediaJobId = job.JobId;
+            startMediaPoll();
+            loadMediaStats();
+        }
+
+        // Scans also start from the schedule, Emby's task page or another browser, while this page stays open.
+        function watchForMediaJob() {
+            if (mediaJobId || document.hidden) return;
+            apiGet('strmcompanion/mediainfo/jobs')
+                .then(function (jobs) {
+                    if (mediaJobId) return;
+                    var active = findActiveMediaJob(jobs);
+                    if (active) attachToMediaJob(active);
+                })
+                .catch(function () {});
+        }
+
+        function startMediaJobWatch() {
+            stopMediaJobWatch();
+            mediaJobWatch = setInterval(watchForMediaJob, 10000);
+        }
+        function stopMediaJobWatch() {
+            if (mediaJobWatch) { clearInterval(mediaJobWatch); mediaJobWatch = null; }
+        }
+
+        function runMediaScan(startPath) {
+            showMediaProgress('Starting...', 0);
 
             apiPost(startPath)
                 .then(function (resp) { mediaJobId = resp.JobId; startMediaPoll(); })
@@ -955,14 +1016,18 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
 
         function pollMediaJob() {
             if (!mediaJobId) return;
-            apiGet('strmcompanion/mediainfo/job/' + mediaJobId)
+            apiGet('strmcompanion/mediainfo/job/' + mediaJobId + '?Since=' + mediaResultsSeen)
                 .then(function (job) {
+                    mediaResultsSeen = job.ResultCount || 0;
                     view.querySelector('#mediaProgressBar').style.width = (job.ProgressPercent || 0) + '%';
                     view.querySelector('#mediaStatusText').textContent   = job.CurrentActivity || '';
                     updateMediaHistoryTable(job);
-                    if (++mediaStatsTick % 5 === 0) loadMediaStats();
+                    // Stats read the whole library, so about every 30 seconds is enough during a scan.
+                    if (++mediaStatsTick % 15 === 0) loadMediaStats();
                     if (job.Status === 'Completed' || job.Status === 'Failed' || job.Status === 'Cancelled') {
                         stopMediaPoll();
+                        // Cleared so the watch can pick up the next scan while these results are on screen.
+                        mediaJobId = null;
                         showMediaResults(job);
                     }
                 })
@@ -975,7 +1040,7 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
 
             var titleEl   = view.querySelector('#mediaResultTitle');
             var summaryEl = view.querySelector('#mediaResultSummary');
-            var count     = Object.keys(job.EpisodeResults || {}).length;
+            var count     = job.ResultCount || 0;
 
             if (job.Status === 'Completed') {
                 titleEl.textContent = 'Scan complete';
@@ -1001,6 +1066,7 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
             view.querySelector('#mediaProgressSection').style.display = 'none';
             view.querySelector('#mediaResultsSection').style.display  = 'none';
             mediaJobId = null;
+            mediaResultsSeen = 0;
         }
 
         function loadMediaLastRun() {
@@ -1010,16 +1076,9 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
 
             apiGet('strmcompanion/mediainfo/jobs')
                 .then(function (jobs) {
-                    // Reconnect to a running full scan; auto-scan jobs must not hide the scan controls
-                    var running = (jobs || []).find(function (j) { return j.Status === 'Running' && !j.IsAutoScan; });
-                    if (running) {
-                        mediaJobId = running.JobId;
-                        view.querySelector('#mediaScanControls').style.display    = 'none';
-                        view.querySelector('#mediaResultsSection').style.display  = 'none';
-                        view.querySelector('#mediaProgressSection').style.display = '';
-                        view.querySelector('#mediaStatusText').textContent        = running.CurrentActivity || 'Resuming...';
-                        view.querySelector('#mediaProgressBar').style.width       = (running.ProgressPercent || 0) + '%';
-                        startMediaPoll();
+                    var active = findActiveMediaJob(jobs);
+                    if (active) {
+                        attachToMediaJob(active);
                         return null;
                     }
                     var finished = (jobs || []).filter(function (j) {
@@ -1061,7 +1120,10 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
         });
         view.querySelector('#btnRetryFailed').addEventListener('click', retryFailedItems);
         view.querySelector('#btnMediaCancel').addEventListener('click', function () {
-            if (mediaJobId) apiDelete('strmcompanion/mediainfo/job/' + mediaJobId);
+            if (mediaJobId) {
+                mediaCancelledJobId = mediaJobId;
+                apiDelete('strmcompanion/mediainfo/job/' + mediaJobId);
+            }
             stopMediaPoll();
             showMediaControls();
             loadMediaStats();
@@ -1121,6 +1183,8 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
                     view.querySelector('#numFirstRetryDays').value  = cfg.MediaInfoFirstRetryDays  || 1;
                     view.querySelector('#numSecondRetryDays').value = cfg.MediaInfoSecondRetryDays || 3;
                     view.querySelector('#numLaterRetryDays').value  = cfg.MediaInfoLaterRetryDays  || 7;
+                    view.querySelector('#chkRetryDelay').checked = cfg.MediaInfoRetryDelayEnabled === true;
+                    applyRetryDelay();
                     var ids = (cfg.MediaInfoLibraryIds || '').split(',')
                         .map(function (s) { return s.trim(); }).filter(Boolean);
                     renderLibraries(ids);
@@ -1155,6 +1219,15 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
                 .catch(function () {
                     container.innerHTML = '<span style="color:#cc4444;font-size:13px;">Failed to load libraries.</span>';
                 });
+        }
+
+        // The retry days only matter while waiting is on, so they are locked otherwise. Their values are kept.
+        function applyRetryDelay() {
+            var on = view.querySelector('#chkRetryDelay').checked;
+            ['#numFirstRetryDays', '#numSecondRetryDays', '#numLaterRetryDays'].forEach(function (id) {
+                view.querySelector(id).disabled = !on;
+            });
+            view.querySelector('#retryDelaySettings').style.opacity = on ? '' : '0.6';
         }
 
         // While "All libraries" is on, every library shows as ticked and locked.
@@ -1215,7 +1288,8 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
                 MediaInfoAutoScan:    view.querySelector('#chkAutoScan').checked,
                 MediaInfoFirstRetryDays:  parseInt(view.querySelector('#numFirstRetryDays').value, 10)  || 1,
                 MediaInfoSecondRetryDays: parseInt(view.querySelector('#numSecondRetryDays').value, 10) || 3,
-                MediaInfoLaterRetryDays:  parseInt(view.querySelector('#numLaterRetryDays').value, 10)  || 7
+                MediaInfoLaterRetryDays:  parseInt(view.querySelector('#numLaterRetryDays').value, 10)  || 7,
+                MediaInfoRetryDelayEnabled: view.querySelector('#chkRetryDelay').checked
             };
             apiPost('strmcompanion/mediainfo/settings', body)
                 .then(function (saved) {
@@ -1241,6 +1315,7 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
         view.querySelector('#btnSaveIntroSettings').addEventListener('click', saveIntroSettings);
         view.querySelector('#btnSaveMediaSettings').addEventListener('click', saveMediaSettings);
         view.querySelector('#chkAllLibraries').addEventListener('change', applyAllLibraries);
+        view.querySelector('#chkRetryDelay').addEventListener('change', applyRetryDelay);
 
         // ============================================================= MERGE VERSION
 
@@ -1347,7 +1422,7 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
             loadMergeLastRun();
             apiGet('strmcompanion/mergeversion/settings')
                 .then(function (cfg) {
-                    view.querySelector('#selectMergeMoviesScope').value  = cfg.MergeMoviesScope || 'GlobalScope';
+                    view.querySelector('#selectMergeMoviesScope').value  = cfg.MergeMoviesScope || 'Disabled';
                     view.querySelector('#selectMergeSeriesScope').value  = cfg.MergeSeriesScope || 'Disabled';
                     view.querySelector('#chkMergeAutoDetect').checked    = !!cfg.MergeAutoDetect;
                 })
@@ -1874,42 +1949,54 @@ define(['emby-button', 'emby-select', 'emby-input'], function () {
                 });
             }
 
-            // Reset intro state
-            introJobId = null;
-            currentSeriesId = null;
-            currentSeasonId = null;
-            stopIntroPoll();
-            queueRunning = false;
-            queueItems.forEach(function (it) { if (it.status === 'running') it.status = 'pending'; });
-            view.querySelector('#seriesSearch').value = '';
-            view.querySelector('#selectedSeriesId').value = '';
-            view.querySelector('#selectedSeriesName').value = '';
-            view.querySelector('#seriesDropdown').style.display = 'none';
-            var selSeason = view.querySelector('#selectSeason');
-            selSeason.disabled = true;
-            selSeason.innerHTML = '<option value="">- Select a series first -</option>';
-            view.querySelector('#btnAddToQueue').disabled = true;
-            hideMarkers();
-            showQueueView();
-            renderQueue();
-            loadSeries();
-            moviesLoaded = false;
-            if (view.querySelector('#selectSplitType').value === 'movie') loadMovies();
-            loadIntroLastRun();
+            // viewshow also fires when coming back from another browser tab or a minimized window, so the intro
+            // state is only reset the first time; after that the queue, the selection and a running job are kept.
+            if (!viewShownBefore) {
+                viewShownBefore = true;
+                introJobId = null;
+                currentSeriesId = null;
+                currentSeasonId = null;
+                stopIntroPoll();
+                queueRunning = false;
+                queueItems.forEach(function (it) { if (it.status === 'running') it.status = 'pending'; });
+                view.querySelector('#seriesSearch').value = '';
+                view.querySelector('#selectedSeriesId').value = '';
+                view.querySelector('#selectedSeriesName').value = '';
+                view.querySelector('#seriesDropdown').style.display = 'none';
+                var selSeason = view.querySelector('#selectSeason');
+                selSeason.disabled = true;
+                selSeason.innerHTML = '<option value="">- Select a series first -</option>';
+                view.querySelector('#btnAddToQueue').disabled = true;
+                hideMarkers();
+                showQueueView();
+                renderQueue();
+                loadSeries();
+                moviesLoaded = false;
+                if (view.querySelector('#selectSplitType').value === 'movie') loadMovies();
+                loadIntroLastRun();
+            } else if (introJobId) {
+                // viewhide stopped the poll. A job that finished meanwhile is picked up and the queue moves on.
+                startIntroPoll();
+            } else if (!queueRunning) {
+                // A job started elsewhere while this page was away.
+                loadIntroLastRun();
+            }
 
-            // Always start on Home tab
-            view.querySelectorAll('.sc-main-tab-btn').forEach(function (b) {
-                b.classList.toggle('active', b.getAttribute('data-sc-main') === 'home');
-            });
-            view.querySelector('#scMainHome').style.display  = '';
-            view.querySelector('#scMainIntro').style.display = 'none';
-            view.querySelector('#scMainMedia').style.display = 'none';
-            view.querySelector('#scMainMerge').style.display = 'none';
+            // viewhide stops these polls, and loadMediaLastRun/loadMergeLastRun skip reconnecting while a job id is set.
+            if (mediaJobId) startMediaPoll();
+            if (mergeJobId) startMergePoll();
+            startMediaJobWatch();
+
+            // Back to the tab that was open; the click also reloads that tab's data.
+            var tabBtn = view.querySelector('.sc-main-tab-btn[data-sc-main="' + lastMainTab + '"]')
+                      || view.querySelector('.sc-main-tab-btn[data-sc-main="home"]');
+            if (tabBtn) tabBtn.click();
         });
 
         view.addEventListener('viewhide', function () {
             stopIntroPoll();
             stopMediaPoll();
+            stopMediaJobWatch();
             stopMergePoll();
         });
     };

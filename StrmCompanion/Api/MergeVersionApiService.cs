@@ -77,7 +77,7 @@ namespace StrmCompanion.Api
         public object Post(SaveMergeVersionSettings request)
         {
             var cfg = Plugin.Instance?.Configuration ?? new PluginConfiguration();
-            cfg.MergeMoviesScope = request.MergeMoviesScope ?? "GlobalScope";
+            cfg.MergeMoviesScope = request.MergeMoviesScope ?? "Disabled";
             cfg.MergeSeriesScope = request.MergeSeriesScope ?? "Disabled";
             cfg.MergeAutoDetect  = request.MergeAutoDetect;
             Plugin.Instance?.SaveConfiguration();
@@ -109,7 +109,7 @@ namespace StrmCompanion.Api
 
         public object Get(GetMergeVersionJobStatus request)
         {
-            var job = PluginEntryPoint.JobManager?.GetJob(request.JobId);
+            var job = PluginEntryPoint.JobManager?.GetJobSnapshot(request.JobId);
             if (job == null)
                 throw new ArgumentException("Job not found: " + request.JobId);
             return job;
@@ -122,8 +122,7 @@ namespace StrmCompanion.Api
 
         public object Get(GetMergeVersionJobs request)
         {
-            var jobs = PluginEntryPoint.JobManager?.GetAllJobs()
-                .Where(j => j.TaskId == "merge-version")
+            var jobs = PluginEntryPoint.JobManager?.GetJobSnapshots("merge-version", includeResults: true)
                 .OrderByDescending(j => j.StartedAt)
                 .ToList();
             return jobs ?? new List<JobInfo>();

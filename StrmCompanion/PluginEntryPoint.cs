@@ -167,6 +167,8 @@ namespace StrmCompanion
                 var isMovie   = item is Movie;
                 var isEpisode = item is Episode;
                 if (!isMovie && !isEpisode) return;
+                if (isMovie && cfg.MergeMoviesScope == "Disabled") return;
+                if (isEpisode && cfg.MergeSeriesScope == "Disabled") return;
 
                 var expectedType = isMovie ? "movies" : "tvshows";
                 CollectionFolder targetLibrary = null;

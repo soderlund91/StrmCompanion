@@ -15,7 +15,10 @@ namespace StrmCompanion.ScheduledTasks
             new LinkedList<TaskCompletionSource<bool>>();
         private static int _active;
 
-        private static int Limit => Math.Max(1, Plugin.Instance?.Configuration?.MediaInfoConcurrency ?? 1);
+        // Replaceable so tests can run without a loaded plugin.
+        internal static Func<int> GetConfiguredLimit = () => Plugin.Instance?.Configuration?.MediaInfoConcurrency ?? 1;
+
+        private static int Limit => Math.Max(1, GetConfiguredLimit());
 
         // Waits in FIFO order for a free slot. Dispose the result to release the slot.
         public static async Task<IDisposable> AcquireAsync(CancellationToken ct)
